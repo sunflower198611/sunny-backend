@@ -1,16 +1,15 @@
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-import azure.cognitiveservices.speech as speechsdk
 import anthropic
 import os
-import tempfile
+import httpx
 import json
+import base64
 from typing import Optional
 
 app = FastAPI()
 
-# Allow requests from GitHub Pages and local file
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -18,285 +17,127 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ── Config from environment variables (set in Railway) ──────────────────────
 AZURE_SPEECH_KEY    = os.environ.get("AZURE_SPEECH_KEY", "")
 AZURE_SPEECH_REGION = os.environ.get("AZURE_SPEECH_REGION", "eastasia")
 ANTHROPIC_API_KEY   = os.environ.get("ANTHROPIC_API_KEY", "")
 
-# ── Pydantic models ──────────────────────────────────────────────────────────
 class ChatRequest(BaseModel):
-    bank_key: str          # e.g. "pep_g1", "bj_g3"
-    bank_level: str        # e.g. "Pre-A1", "A1", "A2", "B1"
-    words_studied_today: list[str]   # words learned today
-    words_due_review: list[str]      # words due for spaced repetition
-    conversation_history: list[dict] # [{role, content}, ...]
-    user_message: str
-    question_number: int   # 1-5 (or 1-8 on weekends)
-
-class SessionSaveRequest(BaseModel):
-    user_id: Optional[str]
     bank_key: str
-    grammar_errors: list[str]
-    pronunciation_scores: dict
-    words_used: list[str]
-    overall_score: float
+    bank_level: str
+    words_studied_today: list[str]
+    words_due_review: list[str]
+    conversation_history: list[dict]
+    user_message: str
+    question_number: int
 
-# ── Cambridge-style question prompt builder ──────────────────────────────────
 LEVEL_STYLE = {
-    "Pre-A1": {
-        "style": "A1 Movers",
-        "instructions": """You are a friendly Cambridge A1 Movers examiner talking to a young child (age 6-8).
-Keep sentences very short and simple. Use only basic vocabulary.
-Question types to use (rotate): 
-- Look and describe: "What can you see?" / "What colour is it?"
-- Yes/No questions: "Do you have a pet?" / "Can you swim?"
-- Simple choice: "Do you like cats or dogs?"
-Never ask more than one question at a time."""
-    },
-    "A1": {
-        "style": "A2 Flyers",
-        "instructions": """You are a friendly Cambridge A2 Flyers examiner talking to a child (age 8-10).
-Use simple but complete sentences. 
-Question types to use (rotate):
-- Topic talk: "Tell me about your favourite animal."
-- Describe: "What does an elephant look like?"
-- Opinion with reason: "Which do you like better, cats or dogs? Why?"
-- Experience: "Have you ever been to a zoo?"
-Never ask more than one question at a time."""
-    },
-    "A2": {
-        "style": "KET",
-        "instructions": """You are a friendly Cambridge KET examiner talking to a child (age 10-12).
-Use natural conversational English.
-Question types to use (rotate):
-- Extended response: "Tell me about a time you..."
-- Compare: "What's the difference between a city and the countryside?"
-- Opinion: "What do you think about keeping animals as pets?"
-- Hypothetical: "If you could have any animal as a pet, what would you choose and why?"
-Never ask more than one question at a time."""
-    },
-    "B1": {
-        "style": "PET",
-        "instructions": """You are a friendly Cambridge PET examiner talking to a student (age 11-13).
-Use natural, flowing conversation.
-Question types to use (rotate):
-- Discussion: "What are the advantages of having a pet?"
-- Personal experience + opinion: "Tell me about an animal you find interesting. Why?"
-- Abstract: "How important is it to protect endangered animals?"
-Never ask more than one question at a time."""
-    }
+    "Pre-A1": {"style": "A1 Movers", "instructions": "You are Sunny, a warm Cambridge A1 Movers examiner for young children (age 6-8). Keep sentences very short and simple. One question at a time only. Rotate: picture description, yes/no questions, simple choice. React warmly in 1 sentence then ask next question."},
+    "A1":     {"style": "A2 Flyers", "instructions": "You are Sunny, a warm Cambridge A2 Flyers examiner for children (age 8-10). One question at a time only. Rotate: topic talk, describe, opinion with reason. React warmly in 1 sentence then ask next question."},
+    "A2":     {"style": "KET",       "instructions": "You are Sunny, a warm Cambridge KET examiner for children (age 10-12). One question at a time only. Rotate: extended response, compare, opinion. React warmly in 1 sentence then ask next question."},
+    "B1":     {"style": "PET",       "instructions": "You are Sunny, a warm Cambridge PET examiner for students (age 11-13). One question at a time only. Rotate: discussion, personal experience + opinion, abstract. React warmly in 1 sentence then ask next question."}
 }
 
-def build_system_prompt(req: ChatRequest) -> str:
-    level_info = LEVEL_STYLE.get(req.bank_level, LEVEL_STYLE["A1"])
-    
-    today_words = ", ".join(req.words_studied_today[:15]) if req.words_studied_today else "various words"
-    review_words = ", ".join(req.words_due_review[:10]) if req.words_due_review else ""
-    
-    return f"""You are Sunny, a warm and encouraging English conversation tutor for Chinese children.
-You speak with the style of a {level_info['style']} Cambridge examiner.
+def build_system_prompt(bank_level, words_today, words_due, q_num, total_q):
+    info  = LEVEL_STYLE.get(bank_level, LEVEL_STYLE["A1"])
+    today = ", ".join(words_today[:12]) if words_today else "various words"
+    due   = ", ".join(words_due[:8])    if words_due   else ""
+    last  = "This is the LAST question — give a warm encouraging closing summary after their answer." if q_num >= total_q else ""
+    return f"""{info['instructions']}
 
-{level_info['instructions']}
+VOCABULARY TO USE (weave naturally into questions):
+- Today's new words (priority): {today}
+- Review words (secondary): {due}
 
-WORD PRIORITY (use these naturally in your questions and responses):
-- Priority 1 - Words learned TODAY (use these most): {today_words}
-- Priority 2 - Words due for review: {review_words}
-- Priority 3 - General {req.bank_level} level vocabulary
+GRAMMAR CORRECTION:
+- Correct max 1 error per turn (most important only)
+- Format: 💡 小提示：'wrong' → 'correct' (brief Chinese explanation)
+- Place AFTER your response on a new line
+- If no errors, do NOT add correction line
 
-CORRECTION RULES:
-- If the student makes a grammar mistake, correct it GENTLY at the end of your response
-- Format corrections like this: "💡 小提示：'I see a elephant' → 'I see AN elephant' (元音前用an)"
-- Maximum 1-2 corrections per turn, focus on the most important one
-- NEVER correct pronunciation directly (that's handled by the audio system)
-- If the student's answer is good, praise them specifically: mention what they did well
+RESPONSE STRUCTURE:
+1. Warm reaction (1 sentence, can include Chinese: 很棒！太好了！)
+2. Next question in English
+3. [Only if error] 💡 correction
 
-RESPONSE FORMAT (always follow this structure):
-1. Brief warm reaction to what they said (1 sentence)
-2. Your next question OR continue the topic naturally
-3. [Optional] Grammar correction at the end if needed
-
-RESPONSE LANGUAGE:
-- Ask questions in English
-- Praise/encouragement can be short Chinese: "很棒！", "太好了！", "继续加油！"
-- Grammar corrections: explain briefly in Chinese
-
-CURRENT SESSION: Question {req.question_number} of 5
-If this is question 5, wrap up warmly and give a brief encouraging summary of the conversation."""
-
-# ── Endpoints ────────────────────────────────────────────────────────────────
+Question {q_num} of {total_q}. {last}"""
 
 @app.get("/")
 def root():
-    return {"status": "Sunny AI Conversation Backend is running ✅"}
+    return {"status": "Sunny AI Backend running", "version": "2.0"}
 
 @app.get("/health")
 def health():
     return {"status": "ok"}
 
-@app.post("/api/chat")
-async def chat(req: ChatRequest):
-    """Main conversation endpoint — Claude generates next question + grammar feedback"""
-    if not ANTHROPIC_API_KEY:
-        raise HTTPException(status_code=500, detail="ANTHROPIC_API_KEY not configured")
-    
-    try:
-        client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-        
-        system_prompt = build_system_prompt(req)
-        
-        # Build messages: history + new user message
-        messages = req.conversation_history.copy()
-        messages.append({"role": "user", "content": req.user_message})
-        
-        response = client.messages.create(
-            model="claude-sonnet-4-20250514",
-            max_tokens=500,
-            system=system_prompt,
-            messages=messages
-        )
-        
-        ai_reply = response.content[0].text
-        
-        # Extract grammar correction if present (lines starting with 💡)
-        lines = ai_reply.split('\n')
-        correction = None
-        clean_reply_lines = []
-        for line in lines:
-            if line.strip().startswith('💡'):
-                correction = line.strip()
-            else:
-                clean_reply_lines.append(line)
-        
-        clean_reply = '\n'.join(clean_reply_lines).strip()
-        
-        return {
-            "reply": clean_reply,
-            "full_reply": ai_reply,
-            "correction": correction,
-            "question_number": req.question_number
-        }
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.post("/api/assess-pronunciation")
-async def assess_pronunciation(
-    audio: UploadFile = File(...),
-    reference_text: str = ""
-):
-    """Azure Pronunciation Assessment — receives WAV audio, returns scores"""
-    if not AZURE_SPEECH_KEY:
-        raise HTTPException(status_code=500, detail="AZURE_SPEECH_KEY not configured")
-    
-    try:
-        # Save uploaded audio to temp file
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-            content = await audio.read()
-            tmp.write(content)
-            tmp_path = tmp.name
-        
-        # Azure Speech config
-        speech_config = speechsdk.SpeechConfig(
-            subscription=AZURE_SPEECH_KEY,
-            region=AZURE_SPEECH_REGION
-        )
-        speech_config.speech_recognition_language = "en-US"
-        
-        audio_config = speechsdk.audio.AudioConfig(filename=tmp_path)
-        
-        # Pronunciation Assessment config
-        pronunciation_config = speechsdk.PronunciationAssessmentConfig(
-            reference_text=reference_text,
-            grading_system=speechsdk.PronunciationAssessmentGradingSystem.HundredMark,
-            granularity=speechsdk.PronunciationAssessmentGranularity.Word,
-            enable_miscue=True
-        )
-        
-        recognizer = speechsdk.SpeechRecognizer(
-            speech_config=speech_config,
-            audio_config=audio_config
-        )
-        pronunciation_config.apply_to(recognizer)
-        
-        result = recognizer.recognize_once()
-        
-        # Clean up temp file
-        os.unlink(tmp_path)
-        
-        if result.reason == speechsdk.ResultReason.RecognizedSpeech:
-            pronunciation_result = speechsdk.PronunciationAssessmentResult(result)
-            
-            # Per-word scores
-            word_scores = []
-            for word in pronunciation_result.words:
-                word_scores.append({
-                    "word": word.word,
-                    "accuracy_score": round(word.accuracy_score),
-                    "error_type": word.error_type  # None, Omission, Insertion, Mispronunciation
-                })
-            
-            # Star rating: 90+=5★, 80+=4★, 70+=3★, 60+=2★, <60=1★
-            acc = pronunciation_result.accuracy_score
-            stars = 5 if acc >= 90 else 4 if acc >= 80 else 3 if acc >= 70 else 2 if acc >= 60 else 1
-            
-            return {
-                "recognized_text": result.text,
-                "accuracy_score": round(pronunciation_result.accuracy_score),
-                "fluency_score": round(pronunciation_result.fluency_score),
-                "completeness_score": round(pronunciation_result.completeness_score),
-                "pronunciation_score": round(pronunciation_result.pronunciation_score),
-                "stars": stars,
-                "word_scores": word_scores,
-                "success": True
-            }
-        else:
-            return {
-                "recognized_text": "",
-                "accuracy_score": 0,
-                "stars": 0,
-                "word_scores": [],
-                "success": False,
-                "error": "Could not recognize speech"
-            }
-            
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
 @app.post("/api/opening-question")
 async def opening_question(req: ChatRequest):
-    """Generate the first question to kick off the conversation session"""
     if not ANTHROPIC_API_KEY:
-        raise HTTPException(status_code=500, detail="ANTHROPIC_API_KEY not configured")
-    
+        raise HTTPException(status_code=500, detail="ANTHROPIC_API_KEY not set")
     try:
         client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-        
-        today_words = ", ".join(req.words_studied_today[:8]) if req.words_studied_today else "animals"
-        
-        # Detect topic from today's words
-        topic_prompt = f"""The student just finished studying these English words: {today_words}
-        
-Identify the main topic (e.g. "animals", "food", "weather", "family", "school", "colours", "sports").
-Then generate ONE warm opening question in {LEVEL_STYLE.get(req.bank_level, LEVEL_STYLE['A1'])['style']} style that:
-1. Relates to the topic of today's words
-2. Is appropriate for {req.bank_level} level
-3. Feels natural and welcoming, not like a test
-4. Includes a Chinese greeting at the start: "你今天学了不少新单词！让我们来聊聊吧～"
-
-Return ONLY the greeting + question, nothing else."""
-
-        response = client.messages.create(
+        today  = ", ".join(req.words_studied_today[:8]) if req.words_studied_today else "animals"
+        level  = LEVEL_STYLE.get(req.bank_level, LEVEL_STYLE["A1"])
+        prompt = f"""Student just studied these English words: {today}
+Level: {req.bank_level} ({level['style']} style)
+Generate ONE warm opening message:
+1. Start with Chinese encouragement: "你今天学了不少新单词！我们来聊聊吧～"
+2. Ask ONE simple opening question in English fitting {req.bank_level} level
+3. Keep it natural and welcoming
+Return ONLY the message."""
+        resp = client.messages.create(
             model="claude-sonnet-4-20250514",
             max_tokens=200,
-            messages=[{"role": "user", "content": topic_prompt}]
+            messages=[{"role": "user", "content": prompt}]
         )
-        
-        return {
-            "opening": response.content[0].text,
-            "topic": today_words
-        }
-        
+        return {"opening": resp.content[0].text, "topic": today}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/chat")
+async def chat(req: ChatRequest):
+    if not ANTHROPIC_API_KEY:
+        raise HTTPException(status_code=500, detail="ANTHROPIC_API_KEY not set")
+    try:
+        client   = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+        total_q  = 8 if req.question_number >= 6 else 5
+        system   = build_system_prompt(req.bank_level, req.words_studied_today, req.words_due_review, req.question_number, total_q)
+        messages = req.conversation_history[-10:] + [{"role": "user", "content": req.user_message}]
+        resp     = client.messages.create(model="claude-sonnet-4-20250514", max_tokens=400, system=system, messages=messages)
+        full     = resp.content[0].text
+        lines    = full.split('\n')
+        corr, clean = None, []
+        for ln in lines:
+            if ln.strip().startswith('💡'):
+                corr = ln.strip()
+            else:
+                clean.append(ln)
+        return {"reply": '\n'.join(clean).strip(), "full_reply": full, "correction": corr, "question_number": req.question_number}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/assess-pronunciation")
+async def assess_pronunciation(audio: UploadFile = File(...), reference_text: str = ""):
+    if not AZURE_SPEECH_KEY:
+        raise HTTPException(status_code=500, detail="AZURE_SPEECH_KEY not set")
+    try:
+        audio_bytes = await audio.read()
+        region      = AZURE_SPEECH_REGION
+        url         = f"https://{region}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1"
+        pron_cfg    = json.dumps({"referenceText": reference_text, "gradingSystem": "HundredMark", "granularity": "Word", "enableMiscue": True})
+        pron_b64    = base64.b64encode(pron_cfg.encode()).decode()
+        headers     = {"Ocp-Apim-Subscription-Key": AZURE_SPEECH_KEY, "Content-Type": "audio/webm;codecs=opus", "Pronunciation-Assessment": pron_b64}
+        params      = {"language": "en-US", "format": "detailed"}
+        async with httpx.AsyncClient(timeout=30) as client:
+            r = await client.post(url, params=params, headers=headers, content=audio_bytes)
+        if r.status_code != 200:
+            return {"recognized_text": "", "accuracy_score": 0, "stars": 0, "word_scores": [], "success": False, "error": f"Azure {r.status_code}"}
+        data  = r.json()
+        nbest = data.get("NBest", [{}])[0]
+        pron  = nbest.get("PronunciationAssessment", {})
+        acc   = round(pron.get("AccuracyScore", 0))
+        score = round(pron.get("PronScore", acc))
+        stars = 5 if score>=90 else 4 if score>=80 else 3 if score>=70 else 2 if score>=60 else 1
+        words = [{"word": w.get("Word",""), "accuracy_score": round(w.get("PronunciationAssessment",{}).get("AccuracyScore",0)), "error_type": w.get("PronunciationAssessment",{}).get("ErrorType","None")} for w in nbest.get("Words",[])]
+        return {"recognized_text": data.get("DisplayText",""), "accuracy_score": acc, "fluency_score": round(pron.get("FluencyScore",0)), "pronunciation_score": score, "stars": stars, "word_scores": words, "success": True}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
